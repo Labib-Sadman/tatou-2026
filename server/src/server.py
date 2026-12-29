@@ -2,6 +2,7 @@ import os
 import io
 import hashlib
 import secrets
+import tempfile
 import datetime as dt
 from pathlib import Path
 from functools import wraps
@@ -59,6 +60,13 @@ def create_app():
     app.config["DB_HOST"] = os.environ.get("DB_HOST", "db")
     app.config["DB_PORT"] = int(os.environ.get("DB_PORT", "3306"))
     app.config["DB_NAME"] = os.environ.get("DB_NAME", "tatou")
+
+    # [sec] Upper bound for any request body.
+    app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_CONTENT_LENGTH", str(50 * 1024 * 1024)))
+
+    @app.errorhandler(413)
+    def _too_large(_e):
+        return jsonify({"error": "file too large"}), 413
 
     app.config["STORAGE_DIR"].mkdir(parents=True, exist_ok=True)
 
@@ -293,12 +301,11 @@ def create_app():
                 rows = conn.execute(
                     text("""
                         SELECT v.id, v.documentid, v.link, v.intended_for, v.secret, v.method
-                        FROM Users u
-                        JOIN Documents d ON d.ownerid = u.id
+                        FROM Documents d
                         JOIN Versions v ON d.id = v.documentid
-                        WHERE u.login = :glogin AND d.id = :did
+                        WHERE d.ownerid = :uid AND d.id = :did
                     """),
-                    {"glogin": str(g.user["login"]), "did": document_id},
+                    {"uid": int(g.user["id"]), "did": document_id},
                 ).all()
         except Exception as e:
             return jsonify({"error": f"database error: {str(e)}"}), 503
@@ -323,12 +330,11 @@ def create_app():
                 rows = conn.execute(
                     text("""
                         SELECT v.id, v.documentid, v.link, v.intended_for, v.method
-                        FROM Users u
-                        JOIN Documents d ON d.ownerid = u.id
+                        FROM Documents d
                         JOIN Versions v ON d.id = v.documentid
-                        WHERE u.login = :glogin
+                        WHERE d.ownerid = :uid
                     """),
-                    {"glogin": str(g.user["login"])},
+                    {"uid": int(g.user["id"])},
                 ).all()
         except Exception as e:
             return jsonify({"error": f"database error: {str(e)}"}), 503
@@ -853,6 +859,80 @@ def create_app():
             "method": method,
             "position": position
         }), 201
+
+    # POST /api/identify-document/<id>  (multipart/form-data)
+    @app.post("/api/identify-document/<int:document_id>")
+    @require_auth
+    def identify_document(document_id: int):
+        # 1. Ownership first: request.form / request.files are not touched yet,
+        #    so the body of an unauthorised request is never parsed.
+        try:
+            with get_engine().connect() as conn:
+                owned = conn.execute(
+                    text("SELECT id FROM Documents WHERE id = :id AND ownerid = :uid"),
+                    {"id": document_id, "uid": int(g.user["id"])},
+                ).first()
+        except Exception:
+            app.logger.exception("identify-document: ownership lookup failed")
+            return jsonify({"error": "database error"}), 503
+        if not owned:
+            # Same answer for "does not exist" and "belongs to someone else"
+            return jsonify({"error": "document not found"}), 404
+
+        # 2. Validate the parameters. "position" is accepted for the contract,
+        #    but WMUtils.read_watermark() has no position argument.
+        upload = request.files.get("file")
+        method = request.form.get("method")
+        key = request.form.get("key")
+        if upload is None or not method or not key:
+            return jsonify({"error": "file, method and key are required"}), 400
+        if method not in WMUtils.METHODS:
+            return jsonify({"error": "unknown watermarking method"}), 405
+
+        data = upload.read()
+        if not data.startswith(b"%PDF-"):
+            return jsonify({"error": "file is not a PDF"}), 400
+
+        # 3. Read the watermark from a temporary copy. The path contains nothing
+        #    chosen by the user, and the directory is removed in every case.
+        try:
+            with tempfile.TemporaryDirectory(prefix="identify-") as tmp:
+                pdf_path = Path(tmp) / "leaked.pdf"
+                pdf_path.write_bytes(data)
+                secret = WMUtils.read_watermark(method=method, pdf=pdf_path, key=key)
+        except Exception as e:
+            # Log the type only: the message could contain the key or a path
+            app.logger.warning("identify-document: read failed (%s)", type(e).__name__)
+            secret = None
+        if not isinstance(secret, str) or not secret:
+            return jsonify({"error": "no watermark could be read with this method and key"}), 400
+
+        # 4. Match. The secret is compared in Python because the column collation
+        #    (utf8mb4_unicode_ci) treats "Secret" and "secret" as equal.
+        try:
+            with get_engine().connect() as conn:
+                rows = conn.execute(
+                    text("""
+                        SELECT id, intended_for, secret
+                        FROM Versions
+                        WHERE documentid = :did AND method = :method
+                        ORDER BY id
+                    """),
+                    {"did": document_id, "method": method},
+                ).all()
+        except Exception:
+            app.logger.exception("identify-document: version lookup failed")
+            return jsonify({"error": "database error"}), 503
+
+        return jsonify({
+            "documentid": document_id,
+            "method": method,
+            "secret": secret,
+            "matches": [
+                {"versionid": int(r.id), "intended_for": r.intended_for or ""}
+                for r in rows if r.secret == secret
+            ],
+        }), 200
 
     # --- RMAP handshake endpoints (rmap-initiate, rmap-get-link) ---
     register_rmap_routes(app, get_engine)

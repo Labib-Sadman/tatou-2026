@@ -95,9 +95,9 @@ class EncryptedMetadataWatermark(WatermarkingMethod):
     ) -> bool:
         try:
             data = load_pdf_bytes(pdf)
-            doc = fitz.open(stream=data, filetype="pdf")
-            doc.close()
-            return True
+            with fitz.open(stream=data, filetype="pdf") as doc:
+                # PyMuPDF cannot save a document without pages
+                return doc.page_count > 0
         except Exception:
             return False
 
