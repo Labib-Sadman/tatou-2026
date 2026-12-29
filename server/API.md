@@ -26,6 +26,7 @@
 - [read-watermark](#read-watermark)
   - **POST** `/api/read-watermark/<int:document_id>`
   - **POST** `/api/read-watermark`
+- [identify-document](#identify-document) — **POST** `/api/identify-document/<int:document_id>`
 - [upload-document](#upload-document) — **POST** `/api/upload-document`
 - [rmap-initiate](#rmap-initiate) — **POST** `/api/rmap-initiate`
 - [rmap-get-link](#rmap-get-link) — **POST** `/api/rmap-get-link`
@@ -347,6 +348,53 @@ This endpoint reads information contain in a pdf document's watermark with the p
 
 **Specification**
  * The endpoint MUST return the secret read in the document.
+
+
+   ## identify-document
+ 
+**Description**  
+This endpoint reads the watermark of a PDF found "in the wild" and lists which versions of document `document_id` carry the same secret, so that the owner can trace which recipient the copy came from.
+ 
+**Path**
+`POST /api/identify-document/<int:document_id>`
+
+**Parameters** (`multipart/form-data`)
+```
+file:     <PDF file>   the PDF to identify
+method:   <string>     the watermarking method to read with
+key:      <string>     the key used when the watermark was created
+position: <string>     optional, as in read-watermark
+```
+
+**Return** (status 200)
+```json
+{
+    "documentid": <int>,
+    "method": <string>,
+    "secret": <string>,
+    "matches": [
+        { "versionid": <int>, "intended_for": <string> }
+    ]
+}
+```
+`matches` is empty if no version matches. Any failure returns `{"error": <string>}` with status 400, 401, 404, 405, 413 or 503.
+
+**Specification**
+ * The identify-document endpoint MUST reject requests without a valid authentication token with status 401.
+ * The identify-document endpoint MUST return 404 with the same error message whether `document_id` does not exist or belongs to another user.
+ * The identify-document endpoint MUST check authentication and document ownership before it parses the uploaded file.
+ * The identify-document endpoint MUST return 400 if `file`, `method` or `key` is missing or empty.
+ * The identify-document endpoint MUST return 405 if `method` is not a registered watermarking method, and MUST NOT use `method` to load code or build a file path.
+ * The identify-document endpoint MUST return 400 if the uploaded file does not start with the `%PDF-` header.
+ * The identify-document endpoint MUST return 413 if the request is larger than the server's maximum upload size.
+ * The identify-document endpoint MUST return 400, never a 500, if the PDF cannot be parsed or no watermark can be read with the given `method` and `key`.
+ * The identify-document endpoint MUST treat the secret read from the file as untrusted input, never build SQL from it, and match it to stored secrets exactly (case-sensitive).
+ * The identify-document endpoint MUST list in `matches` only versions of `document_id` created with the same `method`.
+ * The identify-document endpoint MUST return only `versionid` and `intended_for` for each match, never a download link or storage path.
+ * The identify-document endpoint MUST NOT include stack traces, file system paths, SQL or exception text in error messages.
+ * The identify-document endpoint MUST NOT keep the uploaded file after the response has been sent.
+ * The identify-document endpoint MUST NOT log `key`, the secret or the file contents.
+ * The identify-document endpoint SHOULD record each call in the security log with the user, request path and status code.
 
 
    ## create-watermark
